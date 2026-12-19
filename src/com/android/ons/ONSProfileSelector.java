@@ -32,6 +32,7 @@ import android.os.Looper;
 import android.os.Message;
 import android.os.RemoteException;
 import android.telephony.AvailableNetworkInfo;
+import android.telephony.AccessNetworkConstants;
 import android.telephony.CellInfo;
 import android.telephony.CellInfoLte;
 import android.telephony.CellInfoNr;
@@ -60,7 +61,6 @@ import java.util.Collections;
 import java.util.Comparator;
 import java.util.HashSet;
 import java.util.List;
-import java.util.concurrent.locks.ReentrantLock;
 import java.util.stream.Collectors;
 
 /**
@@ -70,17 +70,11 @@ import java.util.stream.Collectors;
  * Thread safety: ONSProfileSelctor instantiates a handler using the ONS worker thread. State that
  * is accessed by external calls that cannot be posted to this handler are annotated with @GuardedBy
  * and protected in dedicated helpers.
- *
- * Note: Until com.android.internal.telephony.flags.ons_thread_consolidation is cleaned up, an older
- * threading model exists in parallel to the previously described model. In the older model,
- * ONSProfileSelector has its own HandlerThread to post work to. Locking and which thread work
- * should be run on is not consistent and should be altered with caution.
  */
 public class ONSProfileSelector {
     private static final String TAG = "ONSProfileSelector";
     private static final boolean DBG = true;
-    private final FlaggedLock mFlaggedLock =
-            new FlaggedLock(new ReentrantLock(), Flags.onsThreadConsolidation());
+    private final Object mLock = new Object();
 
     private static final int INVALID_SEQUENCE_ID = -1;
     private static final int START_SEQUENCE_ID = 1;
@@ -114,10 +108,10 @@ public class ONSProfileSelector {
 
     @VisibleForTesting
     protected SubscriptionManager mSubscriptionManager;
-    @GuardedBy("mFlaggedLock")
+    @GuardedBy("mLock")
     @VisibleForTesting
     protected List<SubscriptionInfo> mOppSubscriptionInfos;
-    @GuardedBy("mFlaggedLock")
+    @GuardedBy("mLock")
     @VisibleForTesting
     protected List<SubscriptionInfo> mStandaloneOppSubInfos;
     private ONSProfileSelectionCallback mProfileSelectionCallback;
@@ -144,11 +138,22 @@ public class ONSProfileSelector {
                 @Override
                 public void onNetworkAvailability(List<CellInfo> results) {
                     int subId = retrieveBestSubscription(results);
+                    if (mNetworkScanCallback instanceof LoggingUpdateNetworksCallback) {
+                        LoggingUpdateNetworksCallback logCb =
+                                (LoggingUpdateNetworksCallback) mNetworkScanCallback;
+                        if (logCb.mTelemetryScanStartTime > 0) {
+                            logCb.mTelemetryScanLatency = android.os.SystemClock.elapsedRealtime()
+                                    - logCb.mTelemetryScanStartTime;
+                        }
+                        logCb.mTelemetryCellsScanned = (results != null) ? results.size() : 0;
+                        logCb.mTelemetryCellsMatched =
+                                (subId != SubscriptionManager.INVALID_SUBSCRIPTION_ID) ? 1 : 0;
+                    }
+
                     if (subId == SubscriptionManager.INVALID_SUBSCRIPTION_ID) {
                         sendUpdateNetworksCallbackHelper(mNetworkScanCallback,
                                 TelephonyManager.UPDATE_AVAILABLE_NETWORKS_INVALID_ARGUMENTS);
-                        // With this flag, mNetworScanCallback no longer needs protected.
-                        mFlaggedLock.runLockedWhenDisabled(() -> mNetworkScanCallback = null);
+                        mNetworkScanCallback = null;
                         return;
                     }
 
@@ -159,35 +164,42 @@ public class ONSProfileSelector {
 
                 @Override
                 public void onError(int error) {
-                    log("Network scan failed with error " + error);
-                    // With this flag mNetworkScanCallback no longer needs protected.
-                    mFlaggedLock.runLockedWhenDisabled(() -> {
-                        if (mIsEnabled && mAvailableNetworkInfos != null
-                                && !mAvailableNetworkInfos.isEmpty()) {
-                            handleNetworkScanResult(mAvailableNetworkInfos.getFirst().getSubId());
-                        } else {
-                            if (mNetworkScanCallback != null) {
-                                if (mIsEnabled) {
-                                    sendUpdateNetworksCallbackHelper(mNetworkScanCallback,
-                                            TelephonyManager
-                                                    .UPDATE_AVAILABLE_NETWORKS_INVALID_ARGUMENTS);
-                                } else {
-                                    if (Compatibility.isChangeEnabled(
-                                            OpportunisticNetworkService
-                                                    .CALLBACK_ON_MORE_ERROR_CODE_CHANGE)) {
-                                        sendUpdateNetworksCallbackHelper(mNetworkScanCallback,
-                                                TelephonyManager
-                                                        .UPDATE_AVAILABLE_NETWORKS_SERVICE_IS_DISABLED);
-                                    } else {
-                                        sendUpdateNetworksCallbackHelper(mNetworkScanCallback,
-                                                TelephonyManager
-                                                        .UPDATE_AVAILABLE_NETWORKS_UNKNOWN_FAILURE);
-                                    }
-                                }
-                                mNetworkScanCallback = null;
-                            }
+                    if (mNetworkScanCallback instanceof LoggingUpdateNetworksCallback) {
+                        LoggingUpdateNetworksCallback logCb =
+                                (LoggingUpdateNetworksCallback) mNetworkScanCallback;
+                        if (logCb.mTelemetryScanStartTime > 0) {
+                            logCb.mTelemetryScanLatency = android.os.SystemClock.elapsedRealtime()
+                                    - logCb.mTelemetryScanStartTime;
                         }
-                    });
+                    }
+                    log("Network scan failed with error " + error);
+                    if (mIsEnabled && mAvailableNetworkInfos != null
+                            && !mAvailableNetworkInfos.isEmpty()) {
+                        handleNetworkScanResult(mAvailableNetworkInfos.getFirst().getSubId());
+                    } else {
+                        if (mNetworkScanCallback != null) {
+                            if (mIsEnabled) {
+                                sendUpdateNetworksCallbackHelper(mNetworkScanCallback,
+                                        TelephonyManager
+                                                .UPDATE_AVAILABLE_NETWORKS_INVALID_ARGUMENTS);
+                            } else {
+                                if (Compatibility.isChangeEnabled(
+                                        OpportunisticNetworkService
+                                                .CALLBACK_ON_MORE_ERROR_CODE_CHANGE)) {
+                                    sendUpdateNetworksCallbackHelper(
+                                            mNetworkScanCallback,
+                                            TelephonyManager
+                                                .UPDATE_AVAILABLE_NETWORKS_SERVICE_IS_DISABLED);
+                                } else {
+                                    sendUpdateNetworksCallbackHelper(
+                                            mNetworkScanCallback,
+                                            TelephonyManager
+                                                .UPDATE_AVAILABLE_NETWORKS_UNKNOWN_FAILURE);
+                                }
+                            }
+                            mNetworkScanCallback = null;
+                        }
+                    }
                 }
 
                 private void handleNetworkScanResult(int subId) {
@@ -209,13 +221,17 @@ public class ONSProfileSelector {
                             }
                         }
                         mProfileSelectionCallback.onProfileSelectionDone();
-                        // With this flag, this state no longer needs protected.
-                        mFlaggedLock.runLockedWhenDisabled(() -> {
-                            mNetworkScanCallback = null;
-                            mAvailableNetworkInfos = null;
-                        });
+                        mNetworkScanCallback = null;
+                        mAvailableNetworkInfos = null;
                     } else {
                         logDebug("switch to sub:" + subId);
+                        if (mNetworkScanCallback instanceof LoggingUpdateNetworksCallback) {
+                            LoggingUpdateNetworksCallback logCb =
+                                    (LoggingUpdateNetworksCallback) mNetworkScanCallback;
+                            logCb.mTelemetrySwitchOccurred = true;
+                            logCb.mTelemetrySwitchStartTime =
+                                    android.os.SystemClock.elapsedRealtime();
+                        }
                         switchToSubscription(subId, getAvailableESIMPortIndex());
                     }
                 }
@@ -236,10 +252,6 @@ public class ONSProfileSelector {
      * Interface call back to confirm profile selection
      */
     public interface ONSProfileSelectionCallback {
-
-        /**
-         * Interface call back to confirm profile selection
-         */
         void onProfileSelectionDone();
     }
 
@@ -315,31 +327,32 @@ public class ONSProfileSelector {
     }
 
     private int getSubIdUsingAvailableNetworks(String mcc, String mnc, int priorityLevel) {
-        // With this flag, none of the affected state needs to be protected.
-        return mFlaggedLock.runLockedWhenDisabled(() -> {
-            String mccMnc = mcc + mnc;
-            if (mAvailableNetworkInfos != null) {
-                for (AvailableNetworkInfo availableNetworkInfo : mAvailableNetworkInfos) {
-                    if (availableNetworkInfo.getPriority() != priorityLevel) {
-                        continue;
-                    }
-                    for (String availableMccMnc : availableNetworkInfo.getMccMncs()) {
-                        if (TextUtils.equals(availableMccMnc, mccMnc)) {
-                            return availableNetworkInfo.getSubId();
-                        }
+        String mccMnc = mcc + mnc;
+        if (mAvailableNetworkInfos != null) {
+            for (AvailableNetworkInfo availableNetworkInfo : mAvailableNetworkInfos) {
+                if (availableNetworkInfo.getPriority() != priorityLevel) {
+                    continue;
+                }
+                for (String availableMccMnc : availableNetworkInfo.getMccMncs()) {
+                    if (TextUtils.equals(availableMccMnc, mccMnc)) {
+                        return availableNetworkInfo.getSubId();
                     }
                 }
             }
-            return SubscriptionManager.INVALID_SUBSCRIPTION_ID;
-        });
+        }
+        return SubscriptionManager.INVALID_SUBSCRIPTION_ID;
     }
 
     @Nullable private List<SubscriptionInfo> getStandaloneOppSubsInfos() {
-        return mFlaggedLock.runLockedWhenEnabled(() -> mStandaloneOppSubInfos);
+        synchronized (mLock) {
+            return mStandaloneOppSubInfos;
+        }
     }
 
     @Nullable private List<SubscriptionInfo> getOppSubscriptionInfos() {
-        return mFlaggedLock.runLockedWhenEnabled(() -> mOppSubscriptionInfos);
+        synchronized (mLock) {
+            return mOppSubscriptionInfos;
+        }
     }
 
     public SubscriptionInfo getOpportunisticSubInfo(int subId) {
@@ -471,6 +484,15 @@ public class ONSProfileSelector {
             return;
         }
 
+        if (mNetworkScanCallback instanceof LoggingUpdateNetworksCallback) {
+            LoggingUpdateNetworksCallback logCb =
+                    (LoggingUpdateNetworksCallback) mNetworkScanCallback;
+            if (logCb.mTelemetrySwitchStartTime > 0) {
+                logCb.mTelemetrySwitchLatency = android.os.SystemClock.elapsedRealtime()
+                        - logCb.mTelemetrySwitchStartTime;
+            }
+        }
+
         if (enableModem(subId, true)) {
             sendUpdateNetworksCallbackHelper(mNetworkScanCallback,
                 TelephonyManager.UPDATE_AVAILABLE_NETWORKS_SUCCESS);
@@ -490,8 +512,7 @@ public class ONSProfileSelector {
     }
 
     private void updateToken() {
-        // With this flag, mSequenceId does not need to be protected.
-        mFlaggedLock.runLockedWhenDisabled(() -> mSequenceId++);
+        mSequenceId++;
     }
 
     private List<AvailableNetworkInfo> getFilteredAvailableNetworks(
@@ -605,6 +626,12 @@ public class ONSProfileSelector {
                 if (!mSubscriptionManager.isActiveSubId(
                         filteredAvailableNetworks.getFirst().getSubId())) {
                     mNetworkScanCallback = callbackStub;
+                    if (mNetworkScanCallback instanceof LoggingUpdateNetworksCallback) {
+                        LoggingUpdateNetworksCallback logCb =
+                                (LoggingUpdateNetworksCallback) mNetworkScanCallback;
+                        logCb.mTelemetrySwitchOccurred = true;
+                        logCb.mTelemetrySwitchStartTime = android.os.SystemClock.elapsedRealtime();
+                    }
                     switchToSubscription(filteredAvailableNetworks.getFirst().getSubId(),
                             availSIMPortIndex);
                 } else {
@@ -627,6 +654,12 @@ public class ONSProfileSelector {
             } else {
                 mNetworkScanCallback = callbackStub;
                 // start scan immediately
+                if (mNetworkScanCallback instanceof LoggingUpdateNetworksCallback) {
+                    LoggingUpdateNetworksCallback logCb =
+                            (LoggingUpdateNetworksCallback) mNetworkScanCallback;
+                    logCb.mTelemetryScanOccurred = true;
+                    logCb.mTelemetryScanStartTime = android.os.SystemClock.elapsedRealtime();
+                }
                 mNetworkScanCtlr.startFastNetworkScan(filteredAvailableNetworks);
             }
         } else {
@@ -741,18 +774,15 @@ public class ONSProfileSelector {
     }
 
     private void stopProfileScanningProcedure() {
-        // With this flag, none of this state needs protected.
-        mFlaggedLock.runLockedWhenDisabled(() -> {
-            if (mNetworkScanCallback != null) {
-                sendUpdateNetworksCallbackHelper(mNetworkScanCallback,
-                        TelephonyManager.UPDATE_AVAILABLE_NETWORKS_ABORTED);
-                mNetworkScanCallback = null;
-            }
-            mNetworkScanCtlr.stopNetworkScan();
+        if (mNetworkScanCallback != null) {
+            sendUpdateNetworksCallbackHelper(mNetworkScanCallback,
+                    TelephonyManager.UPDATE_AVAILABLE_NETWORKS_ABORTED);
+            mNetworkScanCallback = null;
+        }
+        mNetworkScanCtlr.stopNetworkScan();
 
-            mAvailableNetworkInfos = null;
-            mIsEnabled = false;
-        });
+        mAvailableNetworkInfos = null;
+        mIsEnabled = false;
     }
 
     /**
@@ -777,14 +807,31 @@ public class ONSProfileSelector {
     public void startProfileSelection(List<AvailableNetworkInfo> availableNetworks,
             IUpdateAvailableNetworksCallback callbackStub) {
         logDebug("startProfileSelection availableNetworks: " + availableNetworks);
+
+        IUpdateAvailableNetworksCallback wrapper = callbackStub;
+        if (Flags.enableOnsTelemetry()) {
+            int callerType = enforceModifyPhoneStatePermission(mContext)
+                    ? OnsMetricsStats.CALLER_SYSTEM : OnsMetricsStats.CALLER_CARRIER_APP;
+            int carrierId = -1;
+            int telemetryBandScanned = OnsMetricsStats.BAND_UNKNOWN;
+
+            if (availableNetworks != null && !availableNetworks.isEmpty()) {
+                carrierId = getSimCarrierId(availableNetworks.getFirst().getSubId());
+
+                telemetryBandScanned = getTelemetryBandScanned(availableNetworks);
+            }
+            wrapper = new LoggingUpdateNetworksCallback(callbackStub, callerType, carrierId,
+                    telemetryBandScanned);
+        }
+
         if (availableNetworks == null || availableNetworks.isEmpty()) {
-            if (callbackStub != null) {
-                sendUpdateNetworksCallbackHelper(callbackStub,
+            if (wrapper != null) {
+                sendUpdateNetworksCallbackHelper(wrapper,
                         TelephonyManager.UPDATE_AVAILABLE_NETWORKS_INVALID_ARGUMENTS);
             }
             return;
         }
-        Object[] objects = new Object[]{availableNetworks, callbackStub};
+        Object[] objects = new Object[]{availableNetworks, wrapper};
         Message message = Message.obtain(mHandler, MSG_START_PROFILE_SELECTION, objects);
         message.sendToTarget();
     }
@@ -805,20 +852,43 @@ public class ONSProfileSelector {
      */
     public void selectProfileForData(int subId, boolean needValidation,
             ISetOpportunisticDataCallback callbackStub) {
+        if (Flags.enableOnsTelemetry()) {
+            int callerType = enforceModifyPhoneStatePermission(mContext)
+                    ? OnsMetricsStats.CALLER_SYSTEM : OnsMetricsStats.CALLER_CARRIER_APP;
+
+            int direction = (subId == SubscriptionManager.DEFAULT_SUBSCRIPTION_ID)
+                    ? OnsMetricsStats.DIRECTION_CLEAR_PREFERRED
+                    : OnsMetricsStats.DIRECTION_SET_PREFERRED;
+
+            int targetSubIdForCarrier = (subId == SubscriptionManager.DEFAULT_SUBSCRIPTION_ID)
+                    ? getPreferredDataSubscriptionId() : subId;
+            int carrierId = getSimCarrierId(targetSubIdForCarrier);
+
+            LoggingSetOpptCallback loggingCallback = new LoggingSetOpptCallback(
+                    callbackStub, callerType, direction, needValidation, carrierId);
+
+            executeSelectProfileForData(subId, needValidation, loggingCallback);
+        } else {
+            executeSelectProfileForData(subId, needValidation, callbackStub);
+        }
+    }
+
+    private void executeSelectProfileForData(int subId, boolean needValidation,
+            ISetOpportunisticDataCallback callback) {
         if ((subId == SubscriptionManager.DEFAULT_SUBSCRIPTION_ID)
                 || (isOpportunisticSub(subId) && mSubscriptionManager.isActiveSubId(subId))) {
             try {
                 mSubscriptionManager.setPreferredDataSubscriptionId(subId, needValidation,
-                        mHandler::post, result -> sendSetOpptCallbackHelper(callbackStub, result));
+                        mHandler::post, result -> sendSetOpptCallbackHelper(callback, result));
             } catch (Exception ex) {
                 log("setPreferredDataSubscriptionId failed. subId=" + subId + ", needValidation="
                         + needValidation + ", ex=" + ex);
                 if (Compatibility.isChangeEnabled(
                         OpportunisticNetworkService.CALLBACK_ON_MORE_ERROR_CODE_CHANGE)) {
-                    sendSetOpptCallbackHelper(callbackStub,
+                    sendSetOpptCallbackHelper(callback,
                             TelephonyManager.SET_OPPORTUNISTIC_SUB_REMOTE_SERVICE_EXCEPTION);
                 } else {
-                    sendSetOpptCallbackHelper(callbackStub,
+                    sendSetOpptCallbackHelper(callback,
                             TelephonyManager.SET_OPPORTUNISTIC_SUB_VALIDATION_FAILED);
                 }
                 return;
@@ -829,14 +899,14 @@ public class ONSProfileSelector {
             if (Compatibility.isChangeEnabled(
                     OpportunisticNetworkService.CALLBACK_ON_MORE_ERROR_CODE_CHANGE)) {
                 if (isOpportunisticSub(subId)) {
-                    sendSetOpptCallbackHelper(callbackStub,
+                    sendSetOpptCallbackHelper(callback,
                             TelephonyManager.SET_OPPORTUNISTIC_SUB_INACTIVE_SUBSCRIPTION);
                 } else {
-                    sendSetOpptCallbackHelper(callbackStub,
+                    sendSetOpptCallbackHelper(callback,
                             TelephonyManager.SET_OPPORTUNISTIC_SUB_NO_OPPORTUNISTIC_SUB_AVAILABLE);
                 }
             } else {
-                sendSetOpptCallbackHelper(callbackStub,
+                sendSetOpptCallbackHelper(callback,
                         TelephonyManager.SET_OPPORTUNISTIC_SUB_INACTIVE_SUBSCRIPTION);
             }
         }
@@ -860,7 +930,7 @@ public class ONSProfileSelector {
 
     @VisibleForTesting
     protected void updateOpportunisticSubscriptions() {
-        mFlaggedLock.runLocked(() ->  {
+        synchronized (mLock) {
             mOppSubscriptionInfos = mSubscriptionManager
                     .getOpportunisticSubscriptions().stream()
                     .filter(subInfo -> !subInfo.isGroupDisabled())
@@ -870,7 +940,7 @@ public class ONSProfileSelector {
                         .filter(subInfo -> subInfo.getGroupUuid() == null)
                         .collect(Collectors.toList());
             }
-        });
+        }
     }
 
     private void enableModemStackForNonOpportunisticSlots() {
@@ -908,47 +978,88 @@ public class ONSProfileSelector {
                 mNetworkAvailableCallBack);
         mEuiccManager = c.getSystemService(EuiccManager.class);
         updateOpportunisticSubscriptions();
-        Looper looper;
-        if (!Flags.onsThreadConsolidation()) {
-            mThread = new HandlerThread(TAG);
-            mThread.start();
-            looper = mThread.getLooper();
-        } else {
-            looper = Looper.myLooper();
-        }
+        Looper looper = Looper.myLooper();
         mHandler = new Handler(looper) {
             @Override
             public void handleMessage(Message msg) {
-                // All protected state is protected via helper methods
-                // so it is no longer necessary to acquire mLock here.
-                mFlaggedLock.runLockedWhenDisabled(() -> {
-                    switch (msg.what) {
-                        case MSG_PROFILE_UPDATE:
-                            updateOpportunisticSubscriptions();
-                            enableModemStackForNonOpportunisticSlots();
-                            break;
-                        case MSG_START_PROFILE_SELECTION:
-                            logDebug("Msg received for profile update");
-                            checkProfileUpdate((Object[]) msg.obj);
-                            break;
-                        case MSG_STOP_PROFILE_SELECTION:
-                            logDebug("Msg received to stop profile selection");
-                            stopProfileSelectionProcess((IUpdateAvailableNetworksCallback) msg.obj);
-                            break;
-                        case MSG_SUB_SWITCH_COMPLETE:
-                            logDebug("Msg received for sub switch");
-                            onSubSwitchComplete((int) msg.obj);
-                            break;
-                        default:
-                            log("invalid message");
-                            break;
-                    }
-                });
+                switch (msg.what) {
+                    case MSG_PROFILE_UPDATE:
+                        updateOpportunisticSubscriptions();
+                        enableModemStackForNonOpportunisticSlots();
+                        break;
+                    case MSG_START_PROFILE_SELECTION:
+                        logDebug("Msg received for profile update");
+                        checkProfileUpdate((Object[]) msg.obj);
+                        break;
+                    case MSG_STOP_PROFILE_SELECTION:
+                        logDebug("Msg received to stop profile selection");
+                        stopProfileSelectionProcess((IUpdateAvailableNetworksCallback) msg.obj);
+                        break;
+                    case MSG_SUB_SWITCH_COMPLETE:
+                        logDebug("Msg received for sub switch");
+                        onSubSwitchComplete((int) msg.obj);
+                        break;
+                    default:
+                        log("invalid message");
+                        break;
+                }
             }
         };
         // register for profile update events
         mSubscriptionManager.addOnOpportunisticSubscriptionsChangedListener(
                 AsyncTask.SERIAL_EXECUTOR, mProfileChangeListener);
+    }
+
+
+    private int getTelemetryBandScanned(List<AvailableNetworkInfo> availableNetworks) {
+        boolean hasBand48 = false;
+        boolean hasBand71 = false;
+        boolean hasOther = false;
+
+        for (AvailableNetworkInfo network : availableNetworks) {
+            if (network.getBands() != null) {
+                for (int band : network.getBands()) {
+                    if (band == AccessNetworkConstants.EutranBand.BAND_48) {
+                        hasBand48 = true;
+                    } else if (band == AccessNetworkConstants.NgranBands.BAND_71) {
+                        hasBand71 = true;
+                    } else {
+                        hasOther = true;
+                    }
+                }
+            }
+        }
+
+        if (hasBand48 && hasBand71) {
+            return OnsMetricsStats.BAND_BOTH;
+        } else if (hasBand48) {
+            return OnsMetricsStats.BAND_LTE_BAND48;
+        } else if (hasBand71) {
+            return OnsMetricsStats.BAND_NR_BAND71;
+        } else if (hasOther) {
+            return OnsMetricsStats.BAND_OTHER;
+        }
+        return OnsMetricsStats.BAND_UNKNOWN;
+    }
+
+    private int getSimCarrierId(int subId) {
+        if (subId == SubscriptionManager.INVALID_SUBSCRIPTION_ID
+                || subId == SubscriptionManager.DEFAULT_SUBSCRIPTION_ID) {
+            return -1;
+        }
+        // TODO(b/483580083): Remove `getActiveSubscriptionInfo` lookup later on if the current
+        // fallback caching logic performs well in metrics dashboards. We might not need this.
+        SubscriptionInfo subInfo = mSubscriptionManager.getActiveSubscriptionInfo(subId);
+        if (subInfo == null) {
+            subInfo = getOpportunisticSubInfo(subId);
+        }
+        return (subInfo != null) ? subInfo.getCarrierId() : -1;
+    }
+
+    private boolean enforceModifyPhoneStatePermission(Context context) {
+        return context.checkCallingOrSelfPermission(
+                android.Manifest.permission.MODIFY_PHONE_STATE)
+                == android.content.pm.PackageManager.PERMISSION_GRANTED;
     }
 
     private void log(String msg) {
@@ -989,5 +1100,171 @@ public class ONSProfileSelector {
             pw.decreaseIndent();
         }
         mNetworkScanCtlr.dump(fd, printWriter, args);
+    }
+
+    @VisibleForTesting
+    static int mapPreferredSwitchResult(int resultCode) {
+        return switch (resultCode) {
+            case TelephonyManager.SET_OPPORTUNISTIC_SUB_SUCCESS ->
+                OnsMetricsStats.PREFER_SWITCH_SUCCESS;
+            case TelephonyManager.SET_OPPORTUNISTIC_SUB_VALIDATION_FAILED ->
+                OnsMetricsStats.PREFER_SWITCH_VALIDATION_FAILED;
+            case TelephonyManager.SET_OPPORTUNISTIC_SUB_INACTIVE_SUBSCRIPTION,
+                 TelephonyManager.SET_OPPORTUNISTIC_SUB_NO_OPPORTUNISTIC_SUB_AVAILABLE ->
+                OnsMetricsStats.PREFER_SWITCH_INACTIVE_SUB;
+            case TelephonyManager.SET_OPPORTUNISTIC_SUB_REMOTE_SERVICE_EXCEPTION ->
+                OnsMetricsStats.PREFER_SWITCH_PERMISSION_DENIED;
+            default ->
+                OnsMetricsStats.PREFER_SWITCH_UNKNOWN;
+        };
+    }
+
+    @VisibleForTesting
+    static int mapUpdateNetworksResult(int resultCode) {
+        return switch (resultCode) {
+            case TelephonyManager.UPDATE_AVAILABLE_NETWORKS_SUCCESS ->
+                OnsMetricsStats.UPDATE_NET_SUCCESS;
+            case TelephonyManager.UPDATE_AVAILABLE_NETWORKS_UNKNOWN_FAILURE ->
+                OnsMetricsStats.UPDATE_NET_UNKNOWN_FAILURE;
+            case TelephonyManager.UPDATE_AVAILABLE_NETWORKS_INVALID_ARGUMENTS ->
+                OnsMetricsStats.UPDATE_NET_INVALID_ARGUMENTS;
+            case TelephonyManager.UPDATE_AVAILABLE_NETWORKS_NO_OPPORTUNISTIC_SUB_AVAILABLE ->
+                OnsMetricsStats.UPDATE_NET_NO_OPPORTUNISTIC_SUB_AVAILABLE;
+            case TelephonyManager.UPDATE_AVAILABLE_NETWORKS_DISABLE_MODEM_FAIL ->
+                OnsMetricsStats.UPDATE_NET_DISABLE_MODEM_FAIL;
+            case TelephonyManager.UPDATE_AVAILABLE_NETWORKS_ENABLE_MODEM_FAIL ->
+                OnsMetricsStats.UPDATE_NET_ENABLE_MODEM_FAIL;
+            case TelephonyManager.UPDATE_AVAILABLE_NETWORKS_MULTIPLE_NETWORKS_NOT_SUPPORTED ->
+                OnsMetricsStats.UPDATE_NET_MULTIPLE_NETWORKS_NOT_SUPPORTED;
+            case TelephonyManager.UPDATE_AVAILABLE_NETWORKS_NO_CARRIER_PRIVILEGE ->
+                OnsMetricsStats.UPDATE_NET_NO_CARRIER_PRIVILEGE;
+            case TelephonyManager.UPDATE_AVAILABLE_NETWORKS_ABORTED ->
+                OnsMetricsStats.UPDATE_NET_ABORTED;
+            case TelephonyManager.UPDATE_AVAILABLE_NETWORKS_SIM_PORT_NOT_AVAILABLE ->
+                OnsMetricsStats.UPDATE_NET_SIM_PORT_NOT_AVAILABLE;
+            case TelephonyManager.UPDATE_AVAILABLE_NETWORKS_SERVICE_IS_DISABLED ->
+                OnsMetricsStats.UPDATE_NET_SERVICE_IS_DISABLED;
+            default ->
+                OnsMetricsStats.UPDATE_NET_UNKNOWN;
+        };
+    }
+
+    private class LoggingSetOpptCallback implements ISetOpportunisticDataCallback {
+        private static final String TAG = "LoggingSetOpptCallback";
+        private final ISetOpportunisticDataCallback mClientCallback;
+        private final long mStartTimeRealtime;
+        private final int mCallerType;
+        private final int mDirection;
+        private final boolean mIsValidationRequested;
+        private final int mCarrierId;
+
+        LoggingSetOpptCallback(ISetOpportunisticDataCallback clientCallback,
+                int callerType, int direction, boolean isValidationRequested, int carrierId) {
+            mClientCallback = clientCallback;
+            mStartTimeRealtime = android.os.SystemClock.elapsedRealtime();
+            mCallerType = callerType;
+            mDirection = direction;
+            mIsValidationRequested = isValidationRequested;
+            mCarrierId = carrierId;
+        }
+
+        @Override
+        public android.os.IBinder asBinder() {
+            return mClientCallback != null ? mClientCallback.asBinder() : null;
+        }
+
+        @Override
+        public void onComplete(int result) {
+            long latencyMillis = android.os.SystemClock.elapsedRealtime() - mStartTimeRealtime;
+            int telemetryResult = mapPreferredSwitchResult(result);
+
+            logMetric(telemetryResult, latencyMillis);
+
+            if (mClientCallback != null) {
+                try {
+                    mClientCallback.onComplete(result);
+                } catch (RemoteException exception) {
+                    log("RemoteException triggering client callback: " + exception);
+                }
+            }
+        }
+
+        private void logMetric(int telemetryResult, long latencyMillis) {
+            long validationLatencyMillis = mIsValidationRequested ? latencyMillis : 0;
+
+            Log.d(TAG, "metrics flag enabled - logging OnsPreferredSubSwitch: outcome="
+                    + telemetryResult + ", latencyMillis=" + latencyMillis);
+
+            OnsMetricsStats.getInstance().logPreferredSubSwitch(
+                    telemetryResult,
+                    mCallerType,
+                    mDirection,
+                    mIsValidationRequested,
+                    mCarrierId,
+                    latencyMillis,
+                    validationLatencyMillis,
+                    OnsMetricsStats.LOGGING_SOURCE_PLATFORM
+            );
+        }
+    }
+
+    @VisibleForTesting
+    class LoggingUpdateNetworksCallback implements IUpdateAvailableNetworksCallback {
+        boolean mTelemetryScanOccurred = false;
+        int mTelemetryBandScanned;
+        int mTelemetryCellsScanned = 0;
+        int mTelemetryCellsMatched = 0;
+        boolean mTelemetrySwitchOccurred = false;
+        long mTelemetryScanStartTime = 0L;
+        long mTelemetryScanLatency = 0L;
+        long mTelemetrySwitchStartTime = 0L;
+        long mTelemetrySwitchLatency = 0L;
+
+        private final IUpdateAvailableNetworksCallback mClientCallback;
+        private final long mStartTimeRealtime;
+        private final int mCallerType;
+        private final int mCarrierId;
+
+        LoggingUpdateNetworksCallback(IUpdateAvailableNetworksCallback clientCallback,
+                int callerType, int carrierId, int telemetryBandScanned) {
+            mClientCallback = clientCallback;
+            mStartTimeRealtime = android.os.SystemClock.elapsedRealtime();
+            mCallerType = callerType;
+            mCarrierId = carrierId;
+            mTelemetryBandScanned = telemetryBandScanned;
+        }
+
+        @Override
+        public android.os.IBinder asBinder() {
+            return mClientCallback != null ? mClientCallback.asBinder() : null;
+        }
+
+        @Override
+        public void onComplete(int result) {
+            long latencyMillis = android.os.SystemClock.elapsedRealtime() - mStartTimeRealtime;
+            if (Flags.enableOnsTelemetry()) {
+                OnsMetricsStats.getInstance().logUpdateAvailableNetworks(
+                        mapUpdateNetworksResult(result),
+                        mCallerType,
+                        latencyMillis,
+                        mCarrierId,
+                        mTelemetryScanOccurred,
+                        mTelemetryScanLatency,
+                        mTelemetryBandScanned,
+                        mTelemetryCellsScanned,
+                        mTelemetryCellsMatched,
+                        mTelemetrySwitchLatency,
+                        mTelemetrySwitchOccurred,
+                        OnsMetricsStats.LOGGING_SOURCE_PLATFORM);
+            }
+
+            if (mClientCallback != null) {
+                try {
+                    mClientCallback.onComplete(result);
+                } catch (RemoteException exception) {
+                    log("RemoteException triggering client callback: " + exception);
+                }
+            }
+        }
     }
 }

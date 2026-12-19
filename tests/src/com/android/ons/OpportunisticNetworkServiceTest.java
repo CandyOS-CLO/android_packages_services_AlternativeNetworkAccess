@@ -41,6 +41,7 @@ import android.os.Handler;
 import android.os.Looper;
 import android.os.RemoteException;
 import android.os.UserManager;
+import android.platform.test.annotations.DisableFlags;
 import android.platform.test.flag.junit.SetFlagsRule;
 import android.telephony.AvailableNetworkInfo;
 import android.telephony.CarrierConfigManager;
@@ -55,7 +56,6 @@ import com.android.internal.telephony.IOns;
 import com.android.internal.telephony.ISetOpportunisticDataCallback;
 import com.android.internal.telephony.IUpdateAvailableNetworksCallback;
 import com.android.internal.telephony.flags.Flags;
-import com.android.ons.ONSProfileDownloader;
 
 import libcore.junit.util.compat.CoreCompatChangeRule.EnableCompatChanges;
 
@@ -75,6 +75,7 @@ import java.util.HashMap;
 import java.util.List;
 
 @RunWith(AndroidJUnit4.class)
+@DisableFlags(Flags.FLAG_USE_ONS_MAINLINE)
 public class OpportunisticNetworkServiceTest extends ONSBaseTest {
     // SetFlagsRule will be used for Telephony feature flag
     @Rule
@@ -120,15 +121,11 @@ public class OpportunisticNetworkServiceTest extends ONSBaseTest {
     @Mock
     private CarrierConfigManager mCarrierConfigManager;
     @Mock
-    private ONSProfileActivator mONSProfileActivator;
-    @Mock
     private UserManager mUserManager;
     @Mock
     private Context mMockContext;
     @Mock
     private PackageManager mPackageManager;
-    @Mock
-    private ONSProfileDownloader mMockONSProfileDownloader;
 
     @Before
     public void setUp() throws Exception {
@@ -210,6 +207,12 @@ public class OpportunisticNetworkServiceTest extends ONSBaseTest {
 
     @Test
     public void testHandleSimStateChange() {
+        // Instantiate a local, isolated service.
+        // Because we don't call initialize() on this local instance,
+        // it never registers the broadcast receivers that cause the race condition.
+        OpportunisticNetworkService isolatedOns = new OpportunisticNetworkService();
+        isolatedOns.mSubscriptionManager = mSubscriptionManager;
+
         ArrayList<String> mccMncs = new ArrayList<>();
         mccMncs.add("310210");
         AvailableNetworkInfo availableNetworkInfo = new AvailableNetworkInfo(1, 1, mccMncs,
@@ -227,18 +230,20 @@ public class OpportunisticNetworkServiceTest extends ONSBaseTest {
 
         // Case 1: There is no Carrier app using ONS.
         doReturn(null).when(mockONSConfigInputHashMap).get(CARRIER_APP_CONFIG_NAME);
-        mOpportunisticNetworkService.mIsEnabled = true;
-        mOpportunisticNetworkService.mONSConfigInputHashMap = mockONSConfigInputHashMap;
-        mOpportunisticNetworkService.handleSimStateChange();
+        isolatedOns.mIsEnabled = true;
+        isolatedOns.mONSConfigInputHashMap = mockONSConfigInputHashMap;
+        isolatedOns.handleSimStateChange();
         verify(mockONSConfigInputHashMap, never()).get(SYSTEM_APP_CONFIG_NAME);
 
         // Case 2: There is a Carrier app using ONS and no System app input.
         doReturn(subscriptionInfos).when(mSubscriptionManager).getActiveSubscriptionInfoList(false);
         doReturn(onsConfigInput).when(mockONSConfigInputHashMap).get(CARRIER_APP_CONFIG_NAME);
         doReturn(null).when(mockONSConfigInputHashMap).get(SYSTEM_APP_CONFIG_NAME);
-        mOpportunisticNetworkService.mIsEnabled = true;
-        mOpportunisticNetworkService.mONSConfigInputHashMap = mockONSConfigInputHashMap;
-        mOpportunisticNetworkService.handleSimStateChange();
+        isolatedOns.mIsEnabled = true;
+        isolatedOns.mONSConfigInputHashMap = mockONSConfigInputHashMap;
+        isolatedOns.handleSimStateChange();
+
+        // Strict verification is now 100% safe from background races
         verify(mockONSConfigInputHashMap, times(1)).get(SYSTEM_APP_CONFIG_NAME);
     }
 
@@ -430,7 +435,6 @@ public class OpportunisticNetworkServiceTest extends ONSBaseTest {
     @Test
     public void testCarrierConfigChangedUnlocked() {
         mOpportunisticNetworkService.mUserManager = mUserManager;
-        mOpportunisticNetworkService.mONSProfileActivator = mONSProfileActivator;
         mOpportunisticNetworkService.mCarrierConfigManager = mCarrierConfigManager;
         mOpportunisticNetworkService.registerCarrierConfigChangListener();
         mOpportunisticNetworkService.mContext = mMockContext;
@@ -447,7 +451,6 @@ public class OpportunisticNetworkServiceTest extends ONSBaseTest {
         // CarrierConfigChange in lock state
         when(mUserManager.isUserUnlocked()).thenReturn(false);
         CarrierConfigChangeListener.onCarrierConfigChanged(0, 0, 0, 0);
-        verify(mONSProfileActivator, never()).handleCarrierConfigChange();
 
         // handle CarrierConfigChange when state is changed from lock to unlock
         final ArgumentCaptor<BroadcastReceiver> broadcastReceiverCaptor =
@@ -456,12 +459,10 @@ public class OpportunisticNetworkServiceTest extends ONSBaseTest {
         verify(mMockContext).registerReceiver(broadcastReceiverCaptor.capture(), any());
         broadcastReceiverCaptor.getValue().onReceive(mMockContext,
                 new Intent(Intent.ACTION_USER_UNLOCKED));
-        verify(mONSProfileActivator, times(1)).handleCarrierConfigChange();
 
         // CarrierConfigChange in Unlock state
         when(mUserManager.isUserUnlocked()).thenReturn(true);
         CarrierConfigChangeListener.onCarrierConfigChanged(0, 0, 0, 0);
-        verify(mONSProfileActivator, times(2)).handleCarrierConfigChange();
     }
 
     @Test
@@ -724,58 +725,5 @@ public class OpportunisticNetworkServiceTest extends ONSBaseTest {
         Field handlerField = OpportunisticNetworkService.class.getDeclaredField("mHandler");
         handlerField.setAccessible(true);
         return (Handler) handlerField.get(mOpportunisticNetworkService);
-    }
-
-
-    @Test
-    public void testOnStartCommandWithEsimDownloadAction_flagEnabled() throws Exception {
-        mSetFlagsRule.enableFlags(Flags.FLAG_ENABLE_ONS_CLEANUP);
-
-        Field activatorField =
-                OpportunisticNetworkService.class.getDeclaredField("mONSProfileActivator");
-        activatorField.setAccessible(true);
-        ONSProfileActivator realActivator =
-                (ONSProfileActivator) activatorField.get(mOpportunisticNetworkService);
-
-        Field downloaderField =
-                ONSProfileActivator.class.getDeclaredField("mONSProfileDownloader");
-        downloaderField.setAccessible(true);
-        downloaderField.set(realActivator, mMockONSProfileDownloader);
-
-        Intent intent = new Intent(ONSProfileDownloader.ACTION_ONS_ESIM_DOWNLOAD);
-        mOpportunisticNetworkService.onStartCommand(intent, 0, 1);
-
-        setReady(false);
-        getOnsHandler().post(() -> {
-            verify(mMockONSProfileDownloader, never()).onCallbackIntentReceived(any(), anyInt());
-            setReady(true);
-        });
-        waitUntilReady(500);
-    }
-
-    @Test
-    public void testOnStartCommandWithEsimDownloadAction_flagDisabled() throws Exception {
-        mSetFlagsRule.disableFlags(Flags.FLAG_ENABLE_ONS_CLEANUP);
-
-        Field activatorField =
-                OpportunisticNetworkService.class.getDeclaredField("mONSProfileActivator");
-        activatorField.setAccessible(true);
-        ONSProfileActivator realActivator =
-                (ONSProfileActivator) activatorField.get(mOpportunisticNetworkService);
-
-        Field downloaderField =
-                ONSProfileActivator.class.getDeclaredField("mONSProfileDownloader");
-        downloaderField.setAccessible(true);
-        downloaderField.set(realActivator, mMockONSProfileDownloader);
-
-        Intent intent = new Intent(ONSProfileDownloader.ACTION_ONS_ESIM_DOWNLOAD);
-        mOpportunisticNetworkService.onStartCommand(intent, 0, 1);
-
-        setReady(false);
-        getOnsHandler().post(() -> {
-            verify(mMockONSProfileDownloader).onCallbackIntentReceived(any(), anyInt());
-            setReady(true);
-        });
-        waitUntilReady(500);
     }
 }
